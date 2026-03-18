@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "searxng": {
+      "command": "bash",
+      "args": [
+        "/data/02_serve/searxng/start_mcp.sh"
+      ],
+      "env": {
+        "SEARXNG_URL": "http://127.0.0.1:8888"
+      }
+    }
+  }
+}
