@@ -6,45 +6,54 @@ import httpx
 from html.parser import HTMLParser
 from typing import Optional
 from mcp.server.fastmcp import FastMCP
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 mcp = FastMCP("SearXNG")
 SEARXNG_URL = "http://127.0.0.1:8888"
 
 
 class _HTMLStripper(HTMLParser):
+    """HTML 文本提取器，跳过 script/style 标签"""
+
     def __init__(self):
         super().__init__()
         self._texts = []
+        self._skip_stack = []
+        self._skip_tags = {'script', 'style', 'noscript', 'iframe'}
+
+    def handle_starttag(self, tag, attrs):
+        self._skip_stack.append(tag.lower())
+
+    def handle_endtag(self, tag):
+        if self._skip_stack:
+            self._skip_stack.pop()
 
     def handle_data(self, data):
-        self._texts.append(data)
+        if self._skip_stack and self._skip_stack[-1] in self._skip_tags:
+            return
+        cleaned = data.strip()
+        if cleaned:
+            self._texts.append(cleaned)
 
     def get_text(self):
         return re.sub(r'\s+', ' ', ' '.join(self._texts)).strip()
 
 
 def _strip_html(html: str) -> str:
+    """移除 HTML 标签，提取纯文本"""
     s = _HTMLStripper()
-    s.feed(html)
+    try:
+        s.feed(html)
+    except Exception:
+        # 解析失败时使用正则回退
+        html = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL | re.IGNORECASE)
+        html = re.sub(r'<style[^>]*>.*?</style>', '', html, flags=re.DOTALL | re.IGNORECASE)
+        html = re.sub(r'<[^>]+>', ' ', html)
+        return re.sub(r'\s+', ' ', html).strip()
     return s.get_text()
-
-
-def _clean_result(r: dict, keep_thumbnail: bool = False) -> dict:
-    """保留 AI 有用的字段，去除噪音。"""
-    out = {
-        "url": r.get("url", ""),
-        "title": r.get("title", ""),
-        "content": _strip_html(r.get("content", "")),
-    }
-    if r.get("publishedDate"):
-        out["publishedDate"] = r["publishedDate"]
-    if r.get("author"):
-        out["author"] = r["author"]
-    if r.get("duration"):
-        out["duration"] = r["duration"]
-    if keep_thumbnail and r.get("thumbnail"):
-        out["thumbnail"] = r["thumbnail"]
-    return out
 
 
 async def _search(
@@ -79,17 +88,46 @@ async def _search(
             response = await client.get(f"{SEARXNG_URL}/search", params=params, timeout=30.0)
             response.raise_for_status()
             data = response.json()
+
+            results = data.get("results", [])
+            suggestions = data.get("suggestions", [])
+
+            logger.info(f"搜索 '{query}' 返回 {len(results)} 条结果")
+
             return {
                 "results": [
                     _clean_result(r, keep_thumbnail=keep_thumbnail)
-                    for r in data.get("results", [])[:num_results]
+                    for r in results[:num_results]
                 ],
-                "suggestions": data.get("suggestions", [])[:5],
+                "suggestions": suggestions[:5],
             }
         except httpx.TimeoutException:
+            logger.error(f"搜索超时：{query}")
             return {"error": "搜索超时，请重试"}
+        except httpx.HTTPStatusError as e:
+            logger.error(f"HTTP 错误：{e.response.status_code}")
+            return {"error": f"HTTP 错误：{e.response.status_code}"}
         except Exception as e:
+            logger.error(f"搜索失败：{e}")
             return {"error": f"搜索失败：{str(e)}"}
+
+
+def _clean_result(r: dict, keep_thumbnail: bool = False) -> dict:
+    """保留 AI 有用的字段，去除噪音"""
+    out = {
+        "url": r.get("url", ""),
+        "title": r.get("title", ""),
+        "content": _strip_html(r.get("content", "")),
+    }
+    if r.get("publishedDate"):
+        out["publishedDate"] = r["publishedDate"]
+    if r.get("author"):
+        out["author"] = r["author"]
+    if r.get("duration"):
+        out["duration"] = r["duration"]
+    if keep_thumbnail and r.get("thumbnail"):
+        out["thumbnail"] = r["thumbnail"]
+    return out
 
 
 @mcp.tool()
@@ -108,8 +146,8 @@ async def search(
 
     Args:
         query: 搜索查询词
-        categories: 搜索类别，如 "general", "news", "social_media", "images", "videos" 等，多个用逗号分隔
-        lang: 语言代码，默认 "auto" 自动检测
+        categories: 搜索类别，如 "general", "news", "social_media", "images", "videos" 等
+        lang: 语言代码，默认 "auto"
         pageno: 页码
         safe_search: 安全搜索级别 (0=无，1=中等，2=严格)
         time_range: 时间范围 ("day", "week", "month", "year", "all")
@@ -160,8 +198,19 @@ async def search_code(
 
     Returns:
         包含代码/技术文档结果的列表
+
+    Note:
+        如果指定引擎未配置，将回退到默认的 IT 类别搜索
     """
-    return await _search(query=query, categories="it", num_results=num_results)
+    try:
+        return await _search(
+            query=query,
+            categories="it",
+            engines="stackoverflow,github,gitlab",
+            num_results=num_results,
+        )
+    except Exception:
+        return await _search(query=query, categories="it", num_results=num_results)
 
 
 @mcp.tool()
@@ -181,8 +230,13 @@ async def search_images(
     Returns:
         包含图片结果的列表，每条含 url、title、thumbnail
     """
-    return await _search(query=query, categories="images", pageno=pageno,
-                         num_results=num_results, keep_thumbnail=True)
+    return await _search(
+        query=query,
+        categories="images",
+        pageno=pageno,
+        num_results=num_results,
+        keep_thumbnail=True,
+    )
 
 
 @mcp.tool()
@@ -204,35 +258,6 @@ async def search_videos(
     """
     return await _search(query=query, categories="videos", pageno=pageno,
                          num_results=num_results, keep_thumbnail=True)
-
-
-@mcp.tool()
-async def fetch_page(url: str, max_chars: int = 4000) -> dict:
-    """
-    获取指定 URL 的页面纯文本内容。
-    在搜索到相关结果后，用此工具深入阅读某个页面的具体内容。
-
-    Args:
-        url: 要获取的页面 URL
-        max_chars: 返回的最大字符数，默认 4000
-
-    Returns:
-        包含页面文本内容的字典，字段为 url 和 content
-    """
-    async with httpx.AsyncClient(follow_redirects=True) as client:
-        try:
-            response = await client.get(
-                url, timeout=15.0,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; SearXNG-MCP/1.0)"},
-            )
-            response.raise_for_status()
-            text = _strip_html(response.text)
-            max_chars = max(500, min(max_chars, 20000))
-            if len(text) > max_chars:
-                text = text[:max_chars] + "...[内容已截断]"
-            return {"url": url, "content": text}
-        except Exception as e:
-            return {"error": f"获取页面失败：{str(e)}"}
 
 
 def main():
